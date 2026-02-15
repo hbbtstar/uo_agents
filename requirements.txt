@@ -1,0 +1,7 @@
+# UO Agents - Python Dependencies
+
+# Sync HTTP client for Ollama (avoids httpx+OpenSSL 3.x segfault)
+requests>=2.31.0
+
+# YAML config parsing
+pyyaml>=6.0
