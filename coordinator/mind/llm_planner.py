@@ -62,7 +62,13 @@ class LLMPlanner:
 
     def _build_prompt(self, drives: Dict[str, float],
                       state_summary: str, current_goals: List[str]) -> str:
-        """Build the prompt for goal generation."""
+        """
+        Build the prompt for goal generation.
+
+        Static instruction and examples first, per-call drives/situation/
+        goals last, so Ollama's prefix cache covers the static part. See
+        the layout note on Agent._build_decision_prompt.
+        """
         drives_text = "\n".join(
             f"  {name}: {urgency:.1f}" for name, urgency in
             sorted(drives.items(), key=lambda x: x[1], reverse=True)
@@ -72,6 +78,14 @@ class LLMPlanner:
         return f"""You are {self.archetype or 'an adventurer'} in Ultima Online.
 {self.personality}
 
+Based on your personality and current drives, what should your NEXT immediate goal be?
+Reply with ONE short goal (5-10 words). Examples:
+- "Hunt skeletons in Despise dungeon"
+- "Mine ore at the cave"
+- "Visit the tavern and socialize"
+- "Buy healing potions from vendor"
+- "Explore Destard entrance"
+
 CURRENT DRIVE URGENCY (0-1, higher = more pressing):
 {drives_text}
 
@@ -80,14 +94,6 @@ CURRENT SITUATION:
 
 EXISTING GOALS:
 {goals_text}
-
-Based on your personality and current drives, what should your NEXT immediate goal be?
-Reply with ONE short goal (5-10 words). Examples:
-- "Hunt skeletons in Despise dungeon"
-- "Mine ore at the cave"
-- "Visit the tavern and socialize"
-- "Buy healing potions from vendor"
-- "Explore Destard entrance"
 
 YOUR NEXT GOAL:"""
 

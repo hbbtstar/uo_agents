@@ -223,15 +223,26 @@ class Agent:
 
     def _build_reply_prompt(self, speaker: str, message: str) -> str:
         """Build a focused prompt for replying to someone."""
+        # Static instruction before the dynamic message: see the layout
+        # note on _build_decision_prompt.
         return f"""You are {self.name}, a {self.home_location or 'worker'}. {self.personality}
+
+Reply in character with ONE short sentence. Just the dialogue, no action prefix.
 
 {speaker} just said to you: "{message}"
 
-Reply in character with ONE short sentence. Just the dialogue, no action prefix.
 Your reply:"""
 
     def _build_decision_prompt(self, perception: str, memory_text: str) -> str:
-        """Construct the prompt for decision-making."""
+        """
+        Construct the prompt for decision-making.
+
+        Layout matters for speed: everything static (persona, goals, rules,
+        examples) comes first, everything per-tick (memories, situation)
+        last. Ollama caches the KV state of a prompt's prefix, so only the
+        tail is re-evaluated. Measured 1.9s -> 0.6-0.7s per call from this
+        reorder alone. Do not move the rules back below the situation.
+        """
 
         goals_text = "\n".join([f"- {g}" for g in self.goals])
 
@@ -241,12 +252,6 @@ Your reply:"""
 
 YOUR GOALS:
 {goals_text}
-
-RECENT MEMORIES:
-{memory_text}
-
-CURRENT SITUATION:
-{perception}
 
 What do you do? Pick ONE action type: SAY, WAIT, or MOVE.
 
@@ -260,6 +265,12 @@ EXAMPLES:
 - "Farewell!" heard → SAY | Safe travels!
 - alone, nothing happening → WAIT | keeps working
 - alone, wants to leave → MOVE | tavern
+
+RECENT MEMORIES:
+{memory_text}
+
+CURRENT SITUATION:
+{perception}
 
 ACTION:"""
 

@@ -2,6 +2,8 @@
 Ollama LLM client for agent decision-making.
 
 Uses synchronous requests to avoid httpx+OpenSSL 3.x segfault issues.
+Each call runs in a worker thread (asyncio.to_thread) so the event loop is
+never blocked: one agent's LLM call must not stall every other agent's tick.
 """
 
 import requests
@@ -34,9 +36,8 @@ class OllamaClient:
     async def check_availability(self) -> bool:
         """Check if Ollama is running and models are available."""
         try:
-            response = requests.get(
-                f"{self.base_url}/api/tags",
-                timeout=5.0
+            response = await asyncio.to_thread(
+                requests.get, f"{self.base_url}/api/tags", timeout=5.0
             )
             if response.status_code == 200:
                 data = response.json()
@@ -91,19 +92,25 @@ class OllamaClient:
             selected_model = self.fast_model
 
         try:
-            response = requests.post(
+            # Measured: a blocking post here stalled the whole loop ~1.8s per
+            # call (4 heartbeats in a call vs 72 once threaded).
+            response = await asyncio.to_thread(
+                requests.post,
                 f"{self.base_url}/api/generate",
                 json={
                     "model": selected_model,
                     "prompt": prompt,
                     "stream": False,
+                    # Keep the model resident. The default unloads after 5
+                    # idle minutes and the next call pays a ~5.7s cold load.
+                    "keep_alive": -1,
                     "options": {
                         "num_predict": max_tokens,
                         "temperature": 0.7,
                         "top_p": 0.9,
                     }
                 },
-                timeout=self.timeout
+                timeout=self.timeout,
             )
 
             if response.status_code == 200:
