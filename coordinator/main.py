@@ -88,13 +88,15 @@ class AgentCoordinator:
             base_url=llm_config.get("base_url", "http://localhost:11434"),
             fast_model=llm_config.get("fast_model", "qwen2.5:0.5b-instruct"),
             smart_model=llm_config.get("smart_model", "qwen2.5:1.5b-instruct"),
-            timeout=10.0
+            timeout=llm_config.get("timeout", 20.0),
+            prompt_mode=llm_config.get("prompt_mode", "ollama"),
+            max_concurrent=llm_config.get("max_concurrent", 2),
         )
 
         # Check Ollama availability
         if not await self.llm.check_availability():
             logger.error("Ollama not available! Make sure it's running: ollama serve")
-            logger.error("Then pull models: ollama pull qwen2.5:0.5b-instruct")
+            logger.error(f"Then pull models: ollama pull {self.llm.fast_model}")
             # Continue anyway for testing
 
         # Initialize action executor with locations
@@ -123,6 +125,10 @@ class AgentCoordinator:
 
         # Load PC archetypes from config/archetypes/
         self._load_archetypes()
+
+        # Two-step decisions pick MOVE targets from the executor's location set.
+        for agent in self.agents.values():
+            agent.known_locations = list(locations.keys())
 
         logger.info(f"Initialized {len(self.agents)} agents")
 

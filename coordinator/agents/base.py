@@ -53,6 +53,9 @@ class Agent:
 
     # Memory stream - the core of the architecture
     memories: List[Observation] = field(default_factory=list)
+    # Location keys the executor can resolve; set by the coordinator.
+    # Only used by the two-step decision path to pick a MOVE target.
+    known_locations: List[str] = field(default_factory=list)
 
     # Current state
     current_location: str = ""
@@ -194,11 +197,24 @@ class Agent:
 
         return "\n".join(parts)
 
+    # The cue is the last line of each prompt: the token the model continues
+    # from. In "ollama" prompt mode it stays at the end of the prompt exactly
+    # as before; in "chatml_prefill" mode it opens the assistant turn.
+    DECISION_CUE = "ACTION:"
+    REPLY_CUE = "Your reply:"
+    # Second-step instructions appended to the decision body (prefill mode).
+    LINE_SUFFIX = ("You decided to speak to whoever is nearby. Say ONE short sentence "
+                   "in character. Just the dialogue: no narration, no stage directions.")
+    DESTINATION_SUFFIX = ("You decided to go somewhere else. Choose ONE destination from "
+                          "this list and reply with just its name:")
+
     async def think(self, perception: str, llm_client, game_state: dict = None) -> str:
         """
         Decide what to do based on perception and memory.
-        Returns a raw action string from the LLM.
+        Returns a raw action string for the executor to parse.
         """
+        mode = getattr(llm_client, "prompt_mode", "ollama")
+
         # Check if someone just spoke to us - if so, we MUST reply
         recent_chat = game_state.get("recent_chat", []) if game_state else []
         if recent_chat:
@@ -206,23 +222,152 @@ class Agent:
             last_msg = recent_chat[-1]
             speaker = last_msg.get("speaker", "Someone")
             text = last_msg.get("text", "")
+            if mode == "chatml_prefill":
+                # Same cached prefix as every other call this NPC makes; only
+                # the situation, the message and the instruction are new.
+                line = await llm_client.generate(
+                    self._speech_prompt(
+                        perception,
+                        f'{speaker} just said to you: "{text}"\n\n'
+                        "Reply in character with ONE short sentence. Just the dialogue: "
+                        "no narration, no stage directions."),
+                    prefill=self._speech_prefill(), max_tokens=40, stop=["\n", '"'])
+                line = self._clean_line(line)
+                return f"SAY | {line}" if line else "WAIT | listening"
             prompt = self._build_reply_prompt(speaker, text)
-            max_tokens = 48   # one sentence of dialogue; measured avg 15-22
-        else:
-            # No one spoke - use general decision prompt
-            relevant_memories = self._retrieve_memories(perception, k=5)
-            if relevant_memories:
-                memory_text = "\n".join([f"- {m.description}" for m in relevant_memories])
-            else:
-                memory_text = "(No relevant memories yet)"
-            prompt = self._build_decision_prompt(perception, memory_text)
-            max_tokens = 32   # "WAIT", "MOVE | tavern", or a short greeting
+            # One sentence of dialogue; measured avg 15-22 tokens.
+            response = await llm_client.generate(prompt, max_tokens=40, stop=["\n"])
+            return response.strip()
 
-        # Get LLM response. Stop at the first newline: the answer is one
-        # line, and anything after it is narration the parser discards.
-        response = await llm_client.generate(prompt, max_tokens=max_tokens, stop=["\n"])
+        # No one spoke - use general decision prompt
+        if mode == "chatml_prefill":
+            return await self._think_two_step(
+                self._decision_body(perception), perception, llm_client)
 
+        prompt = self._build_decision_prompt(perception, self._memory_text(perception))
+        # Stop at the first newline: the answer is one line, and anything
+        # after it is narration the parser discards.
+        response = await llm_client.generate(prompt, max_tokens=32, stop=["\n"])
         return response.strip()
+
+    def _memory_text(self, perception: str) -> str:
+        relevant = self._retrieve_memories(perception, k=5)
+        if relevant:
+            return "\n".join(f"- {m.description}" for m in relevant)
+        return "(No relevant memories yet)"
+
+    def _decision_body(self, perception: str) -> str:
+        """
+        The decision prompt without its cue: the one prefix every prefill
+        mode call for this NPC extends.
+
+        Measured: routing a differently-shaped line prompt through an NPC's
+        slot evicted its decision state, and the next decision re-prefilled
+        ~250 tokens (~2s for a 4-token WAIT). Extending one body keeps every
+        call on the same cached prefix.
+        """
+        # No format examples here: the verb call does not need them, and
+        # live they leaked verbatim into speech ("Aye, fine steel here" from
+        # a tavern keeper).
+        return self._strip_cue(
+            self._build_decision_prompt(perception, self._memory_text(perception),
+                                        include_examples=False),
+            self.DECISION_CUE)
+
+    async def _think_two_step(self, body: str, perception: str, llm_client) -> str:
+        """
+        Typed verb first, then generate only what the verb needs.
+
+        Qwen3 answers the decision prompt with a bare verb followed by
+        reasoning prose, never "SAY | text". So: a 4-token verb call (most
+        ticks end here at WAIT), then a line call only for SAY and a
+        destination call only for MOVE. Measured judgment on "player is
+        right next to you": 24/24 SAY, vs 0/8 for qwen2.5.
+        """
+        verb_raw = await llm_client.generate(
+            body, prefill=self.DECISION_CUE, max_tokens=4, stop=["\n"])
+        first = verb_raw.strip().split()[0] if verb_raw.strip() else ""
+        verb = re.sub(r"[^A-Z]", "", first.upper())
+
+        if verb == "SAY":
+            line = await llm_client.generate(
+                self._speech_prompt(perception, self.LINE_SUFFIX),
+                prefill=self._speech_prefill(), max_tokens=40, stop=["\n", '"'])
+            line = self._clean_line(line)
+            return f"SAY | {line}" if line else "WAIT | keeps working"
+
+        if verb == "MOVE":
+            # Live run: agents at the forge chose "britain_forge". Offer
+            # only places they are not already standing.
+            here = getattr(self, "current_location", "") or ""
+            candidates = [k for k in self.known_locations if k != here]
+            if not candidates:
+                return "WAIT | staying put"
+            raw = await llm_client.generate(
+                self._speech_prompt(
+                    perception, f"{self.DESTINATION_SUFFIX}\n{', '.join(candidates)}"),
+                prefill="DESTINATION:", max_tokens=8, stop=["\n"])
+            dest = self._match_location(raw, candidates)
+            return f"MOVE | {dest}" if dest else "WAIT | staying put"
+
+        return "WAIT | keeps working"
+
+    def _speech_prefill(self) -> str:
+        """
+        Open the quote for the model. With a bare "Mira:" it continued the
+        persona description; with the quote open it speaks and closes it,
+        and the closing quote is the stop sequence.
+        """
+        return f'{self.name} says: "'
+
+    @staticmethod
+    def _strip_cue(prompt: str, cue: str) -> str:
+        """Remove the trailing cue line so it can be moved into the prefill."""
+        suffix = "\n\n" + cue
+        assert prompt.endswith(suffix), f"prompt does not end with {cue!r}"
+        return prompt[: -len(suffix)]
+
+    @staticmethod
+    def _clean_line(text: str) -> str:
+        """
+        One line of dialogue: drop stage directions and wrapping quotes.
+
+        Seen live: '*nods* "Well met."', 'the *Codex* of', and
+        'What's your business?" (gruff but warm, eyes fixed on...)' -- a
+        closing quote the model never opened, followed by narration.
+        """
+        text = (text or "").strip()
+        # Stage directions sit at the ends (*nods*, *gently*). Emphasis in
+        # the middle keeps its words: stripping *Codex* left "the  of the".
+        text = re.sub(r"^(?:\*[^*]*\*\s*)+", "", text)
+        text = re.sub(r"(?:\s*\*[^*]*\*)+$", "", text)
+        text = text.replace("*", "")
+        # Quoted speech: keep what is inside the quotes. Unopened closing
+        # quote: keep what came before it. Either way narration after the
+        # quote is dropped.
+        m = re.match(r'^["\u201c](.*?)["\u201d](?:\s|$)', text)
+        if m:
+            text = m.group(1)
+        elif not text.startswith(('"', "\u201c")):
+            text = re.split(r'["\u201d]', text, maxsplit=1)[0]
+        # Trailing parenthetical narration: (gruff but warm)
+        text = re.sub(r"\s*\([^)]*\)\s*$", "", text)
+        return text.strip().strip('"\u201c\u201d').strip("\u2014\u2013- ").strip()
+
+    @staticmethod
+    def _match_location(raw: str, candidates: List[str]) -> Optional[str]:
+        """Map the model's destination text onto one of the candidate keys."""
+        want = (raw or "").strip().strip('"\'.').lower()
+        if not want:
+            return None
+        for key in candidates:
+            if want in (key.lower(), key.lower().replace("_", " ")):
+                return key
+        for key in candidates:
+            k = key.lower()
+            if want in k or k.replace("_", " ") in want:
+                return key
+        return None
 
     def _build_reply_prompt(self, speaker: str, message: str) -> str:
         """Build a focused prompt for replying to someone."""
@@ -236,18 +381,22 @@ Reply in character with ONE short sentence. Just the dialogue, no action prefix.
 
 Your reply:"""
 
-    def _build_decision_prompt(self, perception: str, memory_text: str) -> str:
+    def _static_prefix(self, include_examples: bool = True) -> str:
         """
-        Construct the prompt for decision-making.
-
-        Layout matters for speed: everything static (persona, goals, rules,
-        examples) comes first, everything per-tick (memories, situation)
-        last. Ollama caches the KV state of a prompt's prefix, so only the
-        tail is re-evaluated. Measured 1.9s -> 0.6-0.7s per call from this
-        reorder alone. Do not move the rules back below the situation.
+        Persona, goals and rules: the part of every prompt that never changes
+        per tick. In prefill mode every call this NPC makes extends this
+        exact text, so Ollama keeps it cached and only the tail is prefilled.
         """
-
         goals_text = "\n".join([f"- {g}" for g in self.goals])
+
+        examples = """
+EXAMPLES:
+- "Hail!" heard → SAY | Well met, traveler!
+- "Got swords?" heard → SAY | Aye, fine steel here.
+- "Farewell!" heard → SAY | Safe travels!
+- alone, nothing happening → WAIT | keeps working
+- alone, wants to leave → MOVE | tavern
+""" if include_examples else ""
 
         return f"""You are {self.name}. {self.personality}
 
@@ -259,16 +408,24 @@ YOUR GOALS:
 What do you do? Pick ONE action type: SAY, WAIT, or MOVE.
 
 IF someone spoke to you → you MUST use SAY to reply
+IF someone is nearby but silent → SAY a short greeting (never MOVE away from them)
+IF someone is only in the distance → WAIT, do not shout across the area
 IF alone and bored → use MOVE to go somewhere (tavern, market)
 IF working → use WAIT
+{examples}"""
 
-EXAMPLES:
-- "Hail!" heard → SAY | Well met, traveler!
-- "Got swords?" heard → SAY | Aye, fine steel here.
-- "Farewell!" heard → SAY | Safe travels!
-- alone, nothing happening → WAIT | keeps working
-- alone, wants to leave → MOVE | tavern
+    def _build_decision_prompt(self, perception: str, memory_text: str,
+                               include_examples: bool = True) -> str:
+        """
+        Construct the prompt for decision-making.
 
+        Layout matters for speed: everything static (persona, goals, rules,
+        examples) comes first, everything per-tick (memories, situation)
+        last. Ollama caches the KV state of a prompt's prefix, so only the
+        tail is re-evaluated. Measured 1.9s -> 0.6-0.7s per call from this
+        reorder alone. Do not move the rules back below the situation.
+        """
+        return f"""{self._static_prefix(include_examples)}
 RECENT MEMORIES:
 {memory_text}
 
@@ -276,6 +433,20 @@ CURRENT SITUATION:
 {perception}
 
 ACTION:"""
+
+    def _speech_prompt(self, perception: str, instruction: str) -> str:
+        """
+        Prompt for a spoken line: static prefix + situation + instruction.
+
+        Deliberately no RECENT MEMORIES. Memories hold what this NPC last
+        said, and under a '<name> says: "' prefill the model copied its own
+        previous line verbatim, tick after tick, whatever was asked.
+        """
+        return f"""{self._static_prefix(include_examples=False)}
+CURRENT SITUATION:
+{perception}
+
+{instruction}"""
 
     def _retrieve_memories(self, query: str, k: int = 5) -> List[Observation]:
         """

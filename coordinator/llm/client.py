@@ -7,7 +7,7 @@ never blocked: one agent's LLM call must not stall every other agent's tick.
 """
 
 import requests
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import logging
 import asyncio
 
@@ -23,11 +23,32 @@ class OllamaClient:
         fast_model: str = "qwen2.5:0.5b-instruct",
         smart_model: str = "qwen2.5:1.5b-instruct",
         timeout: float = 30.0,  # seconds
+        prompt_mode: str = "ollama",
+        max_concurrent: int = 2,
     ):
+        """
+        prompt_mode:
+          "ollama"         Send the prompt as-is; Ollama renders the model's
+                           chat template around it. Cue lines ("ACTION:")
+                           sit at the end of the user message.
+          "chatml_prefill" Render ChatML ourselves (raw=true) and put the
+                           cue at the START of the assistant turn, after an
+                           empty think block. Qwen3 needs this: with the cue
+                           in the user message it narrates its reasoning as
+                           the answer; continuing from the cue it emits the
+                           verb. Measured 0/8 usable -> 8/8.
+        """
         self.base_url = base_url.rstrip("/")
         self.fast_model = fast_model
         self.smart_model = smart_model
         self.timeout = timeout
+        if prompt_mode not in ("ollama", "chatml_prefill"):
+            raise ValueError(f"unknown prompt_mode {prompt_mode!r}")
+        self.prompt_mode = prompt_mode
+        # CPU generation throughput is fixed; four concurrent 40-token calls
+        # just share it and all crawl past the timeout (measured: a 4-NPC
+        # burst took 10s and every reply degraded to WAIT). Queue instead.
+        self._sem = asyncio.Semaphore(max(1, max_concurrent))
 
         # Track model availability
         self._available_models: set = set()
@@ -64,6 +85,23 @@ class OllamaClient:
 
         return False
 
+    def render(self, prompt: str, prefill: Optional[str]) -> Tuple[str, bool]:
+        """
+        Turn (prompt, prefill) into the text sent to Ollama.
+
+        Returns (text, raw). In "ollama" mode the prefill is simply appended
+        as the last line, which reproduces the pre-existing prompts byte for
+        byte. In "chatml_prefill" mode the prompt is the user turn and the
+        prefill opens the assistant turn.
+        """
+        if self.prompt_mode == "chatml_prefill":
+            return (
+                f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                f"<|im_start|>assistant\n<think>\n\n</think>\n\n{prefill or ''}",
+                True,
+            )
+        return (f"{prompt}\n\n{prefill}" if prefill else prompt), False
+
     async def generate(
         self,
         prompt: str,
@@ -71,12 +109,14 @@ class OllamaClient:
         use_smart: bool = False,
         max_tokens: int = 100,
         stop: Optional[List[str]] = None,
+        prefill: Optional[str] = None,
     ) -> str:
         """
         Generate a response from the LLM.
 
         Args:
-            prompt: The prompt to send
+            prompt: The prompt to send (the user turn in chatml_prefill mode)
+            prefill: Cue the model continues from; see prompt_mode.
             model: Specific model to use (overrides use_smart)
             use_smart: If True, use the smart model instead of fast
             max_tokens: Maximum tokens to generate. Every prompt here wants
@@ -97,7 +137,10 @@ class OllamaClient:
         else:
             selected_model = self.fast_model
 
+        text, raw = self.render(prompt, prefill)
+
         try:
+          async with self._sem:
             # Measured: a blocking post here stalled the whole loop ~1.8s per
             # call (4 heartbeats in a call vs 72 once threaded).
             response = await asyncio.to_thread(
@@ -105,7 +148,8 @@ class OllamaClient:
                 f"{self.base_url}/api/generate",
                 json={
                     "model": selected_model,
-                    "prompt": prompt,
+                    "prompt": text,
+                    "raw": raw,
                     "stream": False,
                     # Keep the model resident. The default unloads after 5
                     # idle minutes and the next call pays a ~5.7s cold load.

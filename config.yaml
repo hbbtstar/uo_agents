@@ -10,10 +10,33 @@ coordinator:
   port: 9999
 
 llm:
-  # 3B is the sweet spot - smart enough, still fast (~0.8s responses)
-  fast_model: "qwen2.5:3b-instruct"
-  # Smart model for complex decisions (combat, trading) - Phase 2
-  smart_model: "qwen2.5:3b-instruct"
+  # qwen3:4b: same speed class as qwen2.5:3b on CPU, native prefix caching,
+  # and it actually greets players standing next to it (24/24 measured, vs
+  # 0/8 for qwen2.5). Needs prompt_mode: chatml_prefill (below).
+  fast_model: "qwen3:4b"
+  smart_model: "qwen3:4b"
+
+  # How prompts reach the model.
+  #   ollama          Ollama renders the chat template; cue lines end the
+  #                   user message. Use for qwen2.5 and most instruct models.
+  #   chatml_prefill  We render ChatML (raw) and open the assistant turn with
+  #                   the cue after an empty think block. Required for qwen3,
+  #                   which otherwise narrates its reasoning as the answer.
+  #                   Decisions become verb-first: a 4-token call, then a
+  #                   line only for SAY / a destination only for MOVE.
+  prompt_mode: "chatml_prefill"
+
+  # Per-request timeout. A timed-out call degrades to WAIT, silently; on a
+  # CPU box a burst of simultaneous calls needs room to queue.
+  timeout: 20.0
+  # How many LLM requests run at once. CPU generation throughput is shared,
+  # so more parallelism only spreads the same wait across every caller.
+  max_concurrent: 2
+
+  # To go back to the fully-passive-but-safe baseline:
+  #   fast_model: "qwen2.5:3b-instruct"
+  #   smart_model: "qwen2.5:3b-instruct"
+  #   prompt_mode: "ollama"
 
   # Ollama endpoint
   base_url: "http://localhost:11434"

@@ -39,7 +39,7 @@ config.yaml             # NPC agents, locations, LLM settings
 
 ### How It Works
 
-**NPCs** (blacksmith, tavern keeper, etc.) use a simple loop: gate → perceive → LLM thinks → act (SAY/MOVE/WAIT/EMOTE). The gate (`mind/npc_gate.py`) only spends an LLM call when someone spoke, a player arrived or is lingering, or an idle interval has passed; every other tick is a free WAIT. Tunable under `npc:` in `config.yaml`.
+**NPCs** (blacksmith, tavern keeper, etc.) use a simple loop: gate → perceive → LLM thinks → act (SAY/MOVE/WAIT/EMOTE). The gate (`mind/npc_gate.py`) only spends an LLM call when someone spoke, a player arrived or is lingering, or an idle interval has passed; every other tick is a free WAIT. Tunable under `npc:` in `config.yaml`. With `llm.prompt_mode: chatml_prefill` (the qwen3 default) a decision is verb-first: a 4-token call answers WAIT/SAY/MOVE, and only SAY pays for a spoken line, only MOVE for a destination.
 
 **PC agents** use a priority chain — no LLM in the combat loop:
 
@@ -75,7 +75,8 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 # Pull an LLM model
-ollama pull qwen2.5:3b-instruct
+ollama pull qwen3:4b            # default; see llm.prompt_mode in config.yaml
+# ollama pull qwen2.5:3b-instruct  # passive-but-safe fallback (prompt_mode: ollama)
 
 # Run tests (no game connection needed)
 python test_standalone.py
@@ -152,7 +153,29 @@ test_navigation.py   — Navigator, LootController, Planner, grind loop
 test_archetypes.py   — Archetype loading, drive differences, crafting/trading
 test_action_parsing.py — Regex parse characterization + TypeSafe path (stubbed)
 test_npc_gate.py     — NPC think gating triggers and call reduction
+test_prompt_modes.py — ollama vs chatml_prefill rendering, two-step decisions (mocked)
 ```
+
+## Model and prompt mode
+
+The default is **qwen3:4b** with `llm.prompt_mode: chatml_prefill`. Measured against
+qwen2.5:3b and phi4-mini on the real prompts: same speed class on CPU, native prefix
+caching, and it greets a player standing next to it 24/24 times where qwen2.5 answered
+WAIT 8/8 and phi4-mini walked away half the time.
+
+qwen3 needs the prefill mode: with the cue (`ACTION:`) at the end of the user message it
+narrates its reasoning as the answer; with the cue opening the assistant turn after an
+empty think block it emits the verb. The client renders ChatML itself (`raw: true`) and
+every call an NPC makes extends one static prefix (persona, goals, rules), so the
+expensive part stays cached across verb, line and reply calls. Spoken lines carry no
+memories on purpose: with them in context the model copied its own previous line.
+
+To go back to the passive-but-safe baseline, set `fast_model`/`smart_model` to
+`qwen2.5:3b-instruct` and `prompt_mode: ollama`; the ollama-mode prompts are unchanged.
+
+Hybrid/recurrent models (qwen3.5, lfm2) do not prefix-cache on llama.cpp without a
+checkpoint at the static/dynamic boundary; see the session notes in git history before
+trying one.
 
 ## Optional: TypeSafe action parsing
 
