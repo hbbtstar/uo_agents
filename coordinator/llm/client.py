@@ -7,7 +7,7 @@ never blocked: one agent's LLM call must not stall every other agent's tick.
 """
 
 import requests
-from typing import Optional
+from typing import List, Optional
 import logging
 import asyncio
 
@@ -70,6 +70,7 @@ class OllamaClient:
         model: Optional[str] = None,
         use_smart: bool = False,
         max_tokens: int = 100,
+        stop: Optional[List[str]] = None,
     ) -> str:
         """
         Generate a response from the LLM.
@@ -78,7 +79,12 @@ class OllamaClient:
             prompt: The prompt to send
             model: Specific model to use (overrides use_smart)
             use_smart: If True, use the smart model instead of fast
-            max_tokens: Maximum tokens to generate
+            max_tokens: Maximum tokens to generate. Every prompt here wants
+                a single line, so callers pass a tight cap: measured, a
+                verbose persona would otherwise narrate ~80 tokens after
+                "WAIT |" that the parser then discards (3.3s of generation
+                for a 5-token answer).
+            stop: Stop sequences; ["\n"] ends generation at the first line.
 
         Returns:
             The generated text response
@@ -108,6 +114,7 @@ class OllamaClient:
                         "num_predict": max_tokens,
                         "temperature": 0.7,
                         "top_p": 0.9,
+                        **({"stop": stop} if stop else {}),
                     }
                 },
                 timeout=self.timeout,

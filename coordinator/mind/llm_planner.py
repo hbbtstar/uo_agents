@@ -49,7 +49,8 @@ class LLMPlanner:
         prompt = self._build_prompt(drives, state_summary, current_goals)
 
         try:
-            response = await llm_client.generate(prompt, use_smart=True, max_tokens=100)
+            # One short goal on one line; _parse_goal keeps only the first line.
+            response = await llm_client.generate(prompt, use_smart=True, max_tokens=24, stop=["\n"])
             goal = self._parse_goal(response)
             if goal:
                 self.last_goal = goal

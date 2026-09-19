@@ -207,6 +207,7 @@ class Agent:
             speaker = last_msg.get("speaker", "Someone")
             text = last_msg.get("text", "")
             prompt = self._build_reply_prompt(speaker, text)
+            max_tokens = 48   # one sentence of dialogue; measured avg 15-22
         else:
             # No one spoke - use general decision prompt
             relevant_memories = self._retrieve_memories(perception, k=5)
@@ -215,9 +216,11 @@ class Agent:
             else:
                 memory_text = "(No relevant memories yet)"
             prompt = self._build_decision_prompt(perception, memory_text)
+            max_tokens = 32   # "WAIT", "MOVE | tavern", or a short greeting
 
-        # Get LLM response
-        response = await llm_client.generate(prompt)
+        # Get LLM response. Stop at the first newline: the answer is one
+        # line, and anything after it is narration the parser discards.
+        response = await llm_client.generate(prompt, max_tokens=max_tokens, stop=["\n"])
 
         return response.strip()
 
