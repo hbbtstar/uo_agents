@@ -21,7 +21,9 @@ coordinator/
     goals.py            # Goal manager with drive-based prioritization
     planner.py          # Rule-based plans (grind loops, travel, rest)
     llm_planner.py      # Periodic LLM strategic re-evaluation (~60s)
+    npc_gate.py         # Rule-based throttle: which NPC ticks get an LLM call
   actions/executor.py   # LLM output → game commands
+  actions/typesafe_parser.py  # Optional typed action parsing (off by default)
   llm/client.py         # Ollama HTTP client
   main.py               # Coordinator — TCP server, tick loop, PC/NPC branching
 scripts/
@@ -37,7 +39,7 @@ config.yaml             # NPC agents, locations, LLM settings
 
 ### How It Works
 
-**NPCs** (blacksmith, tavern keeper, etc.) use a simple loop: perceive → LLM thinks → act (SAY/MOVE/WAIT/EMOTE).
+**NPCs** (blacksmith, tavern keeper, etc.) use a simple loop: gate → perceive → LLM thinks → act (SAY/MOVE/WAIT/EMOTE). The gate (`mind/npc_gate.py`) only spends an LLM call when someone spoke, a player arrived or is lingering, or an idle interval has passed; every other tick is a free WAIT. Tunable under `npc:` in `config.yaml`.
 
 **PC agents** use a priority chain — no LLM in the combat loop:
 
@@ -148,7 +150,39 @@ test_world_state.py  — WorldState parsing, edge cases
 test_combat.py       — Combat decisions, personality effects
 test_navigation.py   — Navigator, LootController, Planner, grind loop
 test_archetypes.py   — Archetype loading, drive differences, crafting/trading
+test_action_parsing.py — Regex parse characterization + TypeSafe path (stubbed)
+test_npc_gate.py     — NPC think gating triggers and call reduction
 ```
+
+## Optional: TypeSafe action parsing
+
+Small models are inconsistent about output format. When one replies
+`SAY | Aye, fine steel here` the regex parser in `actions/executor.py` handles
+it exactly. When it replies `Aye, fine steel here` with no prefix, or
+`I shall head to the market`, the parser falls back to keyword guessing against
+a hardcoded word list — which, among other things, routes every destination
+phrased with an article to the tavern.
+
+Setting `typesafe.enabled` in `config.yaml` replaces that guessing step with a
+typed judgment: one request asks which action the text expresses and which of
+the known locations it names, choosing from a closed set built from your
+`locations` config. Well-formed output short-circuits before any network call,
+so this only costs a request on the ticks that were already guessing.
+
+```bash
+pip install typesafe-sdk
+export TYPESAFE_API_KEY=...      # read from the environment, not config.yaml
+```
+
+```yaml
+typesafe:
+  enabled: true
+```
+
+**This is off by default and the stack stays fully local without it.** Turning
+it on sends the model's action text to a hosted API. Every failure mode — no
+key, no SDK, API error, timeout, low confidence — falls back to the existing
+regex path, so the tick loop never breaks on it.
 
 ## License
 

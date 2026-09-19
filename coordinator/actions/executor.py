@@ -15,13 +15,17 @@ logger = logging.getLogger(__name__)
 class ActionExecutor:
     """Parses LLM output and creates executable game commands."""
 
-    def __init__(self, locations: Dict[str, Dict[str, Any]]):
+    def __init__(self, locations: Dict[str, Dict[str, Any]], typesafe_parser=None):
         """
         Args:
             locations: Dict mapping location names to coordinates
                        e.g. {"tavern": {"x": 1420, "y": 1710, "z": 0}}
+            typesafe_parser: Optional TypeSafeParser. When present, it resolves
+                       the ambiguous cases that would otherwise fall through to
+                       keyword guessing. Only used via parse_async().
         """
         self.locations = locations
+        self.typesafe_parser = typesafe_parser
 
         # Build a lookup for fuzzy location matching
         self._location_lookup = {}
@@ -36,9 +40,48 @@ class ActionExecutor:
         """
         Parse LLM output to extract action type and details.
         Handles various formats since small models are inconsistent.
+
+        Structured formats are matched first; anything left over goes to
+        keyword guessing. parse_async() can route that second half through
+        TypeSafe instead.
         """
         llm_output = llm_output.strip()
 
+        structured = self._parse_structured(llm_output)
+        if structured:
+            return structured
+
+        return self._parse_heuristic(llm_output)
+
+    async def parse_async(self, llm_output: str, context: str = None) -> Tuple[str, str]:
+        """
+        Same contract as parse(), but resolves ambiguous text with TypeSafe
+        when a parser is configured.
+
+        Unambiguous output short-circuits before any network call, so this
+        only costs a request on the ticks where the regex path was guessing.
+        Any failure falls back to parse()'s keyword heuristics.
+        """
+        llm_output = llm_output.strip()
+
+        structured = self._parse_structured(llm_output)
+        if structured:
+            return structured
+
+        if self.typesafe_parser:
+            judged = await self.typesafe_parser.parse(llm_output, context=context)
+            if judged:
+                return judged
+
+        return self._parse_heuristic(llm_output)
+
+    def _parse_structured(self, llm_output: str) -> Optional[Tuple[str, str]]:
+        """
+        Match the formats the prompt actually asks for.
+
+        These are unambiguous -- an explicit action verb or quoted dialogue --
+        so they need no judgment. Returns None if nothing matched.
+        """
         # Pattern 0: Bare action word with no details (WAIT., Move., etc)
         bare_match = re.match(r'^(?:ACTION:\s*)?(WAIT|MOVE|SAY)\.?$', llm_output, re.IGNORECASE)
         if bare_match:
@@ -81,6 +124,16 @@ class ActionExecutor:
             text = llm_output.strip('"')
             return "SAY", text
 
+        return None
+
+    def _parse_heuristic(self, llm_output: str) -> Tuple[str, str]:
+        """
+        Guess at intent from keywords. Always returns something.
+
+        This is the weak half: a hardcoded vocabulary list standing in for
+        understanding what the text meant. It stays as the fallback for when
+        TypeSafe is off or unreachable.
+        """
         # Pattern 5: Contains dialogue markers (expanded list)
         lower = llm_output.lower()
         dialogue_markers = [

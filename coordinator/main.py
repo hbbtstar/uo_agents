@@ -25,7 +25,7 @@ from typing import Dict, Any, Optional
 import yaml
 
 from agents import Agent
-from actions import ActionExecutor
+from actions import ActionExecutor, TypeSafeParser
 from llm import OllamaClient
 from senses import WorldState
 from body.combat import CombatController
@@ -37,6 +37,7 @@ from mind.drives import DriveEvaluator
 from mind.goals import GoalManager
 from mind.planner import Planner
 from mind.llm_planner import LLMPlanner
+from mind.npc_gate import NpcGate
 
 # Configure logging
 logging.basicConfig(
@@ -75,6 +76,7 @@ class AgentCoordinator:
         self.crafting_controllers: Dict[str, CraftingController] = {}
         self.trading_controllers: Dict[str, TradingController] = {}
         self.llm_planners: Dict[str, LLMPlanner] = {}
+        self.npc_gates: Dict[str, NpcGate] = {}
 
     async def initialize(self):
         """Initialize all components."""
@@ -97,7 +99,21 @@ class AgentCoordinator:
 
         # Initialize action executor with locations
         locations = self.config.get("locations", {})
-        self.executor = ActionExecutor(locations)
+
+        # Optional TypeSafe parsing for ambiguous model output. Off by
+        # default so the stack stays fully local; see config.yaml.
+        typesafe_config = self.config.get("typesafe", {})
+        typesafe_parser = None
+        if typesafe_config.get("enabled", False):
+            typesafe_parser = TypeSafeParser(
+                locations,
+                model=typesafe_config.get("model"),
+                timeout=typesafe_config.get("timeout", 5.0),
+                min_confidence=typesafe_config.get("min_confidence", 0.0),
+            )
+            logger.info("TypeSafe action parsing requested (enabled in config)")
+
+        self.executor = ActionExecutor(locations, typesafe_parser=typesafe_parser)
 
         # Create agents from config
         for agent_config in self.config.get("agents", []):
@@ -219,6 +235,12 @@ class AgentCoordinator:
                      f"flee@{self.combat_controllers[name].flee_health_pct:.0%}, "
                      f"drives={list(agent.drive_weights.keys())}")
 
+    async def shutdown(self):
+        """Release resources held by optional components."""
+        parser = getattr(self.executor, "typesafe_parser", None) if self.executor else None
+        if parser:
+            await parser.aclose()
+
     async def start_server(self):
         """Start the TCP server for ClassicAssist bridges."""
         coord_config = self.config.get("coordinator", {})
@@ -333,7 +355,27 @@ class AgentCoordinator:
             return await self._handle_npc_tick(agent, game_state)
 
     async def _handle_npc_tick(self, agent: Agent, game_state: Dict[str, Any]) -> Dict[str, Any]:
-        """Handle NPC tick - original perceive->think->act loop."""
+        """Handle NPC tick - gate, then perceive->think->act."""
+        # === GATE (rule-based, no LLM) ===
+        # Most ticks nothing has changed and the answer is WAIT. Do not
+        # spend ~2.5s of prefill to have the model say so.
+        gate = self.npc_gates.get(agent.name)
+        if gate is None:
+            npc_config = self.config.get("npc", {})
+            gate = NpcGate(
+                social_cooldown=npc_config.get("social_cooldown", 20.0),
+                idle_interval=npc_config.get("idle_interval", 60.0),
+                social_distance=npc_config.get("social_distance", 5),
+            )
+            self.npc_gates[agent.name] = gate
+
+        think, reason = gate.should_think(game_state)
+        if not think:
+            logger.debug(f"{agent.name} [IDLE] {reason}")
+            return {"status": "ok", "command": {"type": "wait", "duration": 1000}}
+        gate.mark_thought()
+        logger.info(f"{agent.name} [THINK] {reason}")
+
         # === PERCEPTION ===
         perception = agent.perceive(game_state)
         logger.debug(f"{agent.name} perceives:\n{perception}")
@@ -343,7 +385,7 @@ class AgentCoordinator:
         logger.info(f"{agent.name} decides: {decision}")
 
         # === ACTION ===
-        action_type, details = self.executor.parse(decision)
+        action_type, details = await self.executor.parse_async(decision, context=perception)
         command = self.executor.to_command(action_type, details)
 
         # Record what we did
@@ -406,7 +448,7 @@ class AgentCoordinator:
             decision = await agent.think(perception, self.llm, game_state)
             logger.info(f"{name} [SOCIAL] {decision}")
 
-            action_type, details = self.executor.parse(decision)
+            action_type, details = await self.executor.parse_async(decision, context=perception)
             command = self.executor.to_command(action_type, details)
 
             if action_type == "SAY":
@@ -499,7 +541,9 @@ class AgentCoordinator:
                 elif top == "social":
                     if state.nearby_players:
                         decision = await agent.think(perception, self.llm, game_state)
-                        action_type, details = self.executor.parse(decision)
+                        action_type, details = await self.executor.parse_async(
+                            decision, context=perception
+                        )
                         command = self.executor.to_command(action_type, details)
                         if action_type == "SAY":
                             agent.said(details)
@@ -716,12 +760,15 @@ async def main():
     coordinator = AgentCoordinator(config)
     await coordinator.initialize()
 
-    if args.test:
-        # Run test mode
-        await run_test_mode(coordinator)
-    else:
-        # Start server and wait
-        await coordinator.start_server()
+    try:
+        if args.test:
+            # Run test mode
+            await run_test_mode(coordinator)
+        else:
+            # Start server and wait
+            await coordinator.start_server()
+    finally:
+        await coordinator.shutdown()
 
 
 if __name__ == "__main__":

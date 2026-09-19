@@ -5,3 +5,8 @@ requests>=2.31.0
 
 # YAML config parsing
 pyyaml>=6.0
+
+# Optional: typed action parsing via TypeSafe (config: typesafe.enabled).
+# Not needed for the default fully-local setup -- the coordinator falls back
+# to regex parsing when this is absent.
+# typesafe-sdk>=0.7.0

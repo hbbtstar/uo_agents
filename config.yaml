@@ -18,63 +18,116 @@ llm:
   # Ollama endpoint
   base_url: "http://localhost:11434"
 
+# Optional: TypeSafe for resolving ambiguous model output into typed actions.
+#
+# Off by default -- with enabled: false nothing leaves the machine and the
+# regex parser behaves exactly as before. Turning it on sends the model's
+# action text (not your world state) to a hosted API, so it is opt-in.
+#
+# Well-formed output ("SAY | Aye, fine steel here") never reaches TypeSafe;
+# only text the regex ladder would have had to guess at does.
+#
+# Requires: pip install typesafe-sdk, and export TYPESAFE_API_KEY=...
+# The key is read from the environment on purpose -- do not put it here.
+typesafe:
+  enabled: false
+
+  # Per-request timeout in seconds. This sits in the agent tick loop, so a
+  # slow answer is worse than falling back to regex.
+  timeout: 5.0
+
+  # Accept answers below this confidence anyway (0.0 = always accept).
+  # Action choice here is low-stakes -- guessing WAIT instead of EMOTE costs
+  # nothing -- and the fallback is keyword matching, which is the weaker
+  # guess. Raise toward 0.6 if you would rather keep the old behavior on
+  # close calls.
+  min_confidence: 0.0
+
+  # Optional model override; omit for the SDK default.
+  # model: null
+
+# NPC think gating. NPCs only call the LLM when something is worth it:
+# someone spoke (always), a player arrived (always), a player is lingering
+# (every social_cooldown seconds), or nobody is around (every idle_interval
+# seconds, so they still wander). Every other tick is a free WAIT.
+#
+# Ungated, four NPCs on a 2s tick cost ~8s of CPU per round and ~83% of the
+# calls produced the word "WAIT". These defaults cut that by roughly 90%.
+npc:
+  social_cooldown: 20.0   # seconds between thinks while a player lingers
+  idle_interval: 60.0     # seconds between thinks when alone
+  social_distance: 5      # tiles; matches the "nearby" band in perceive()
+
 # World locations (Britain area)
+# `description` is optional and only read when typesafe.enabled -- it lets
+# the parser match text that implies a place without naming it.
 locations:
   britain_forge:
     name: "Britain Forge"
     x: 1416
     y: 1696
     z: 0
+    description: "A blacksmith's forge, for smithing, repairs and hammering steel."
   britain_bank:
     name: "Britain Bank"
     x: 1438
     y: 1690
     z: 0
+    description: "The bank, for storing and withdrawing gold and goods."
   tavern:
     name: "The Salty Dog Tavern"
     x: 1420
     y: 1710
     z: 0
+    description: "A tavern, for drinking, resting somewhere warm and socializing."
   market:
     name: "Britain Market"
     x: 1400
     y: 1700
     z: 0
+    description: "The market, for buying and selling supplies and wares."
   covetous_entrance:
     name: "Covetous Entrance"
     x: 2498
     y: 916
     z: 0
+    description: "A dungeon entrance, for hunting monsters and finding loot."
   destard_entrance:
     name: "Destard Entrance"
     x: 1176
     y: 2637
     z: 0
+    description: "A dungeon entrance known for dragons and dangerous beasts."
   despise_entrance:
     name: "Despise Entrance"
     x: 1296
     y: 1082
     z: 0
+    description: "A dungeon entrance, for hunting weaker monsters."
   shame_entrance:
     name: "Shame Entrance"
     x: 511
     y: 1565
     z: 0
+    description: "A dungeon entrance, for hunting monsters and finding loot."
   britain_moongate:
     name: "Britain Moongate"
     x: 1336
     y: 1997
     z: 0
+    description: "A moongate, for teleporting to distant cities."
   britain_healer:
     name: "Britain Healer"
     x: 1454
     y: 1694
     z: 0
+    description: "A healer, for curing wounds, poison and resurrection."
   mining_cave:
     name: "Mining Cave"
     x: 2559
     y: 488
     z: 0
+    description: "A cave, for mining ore and digging for metal."
 
 agents:
   - name: "Cedric"
