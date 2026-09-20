@@ -156,26 +156,116 @@ test_npc_gate.py     — NPC think gating triggers and call reduction
 test_prompt_modes.py — ollama vs chatml_prefill rendering, two-step decisions (mocked)
 ```
 
-## Model and prompt mode
+## Which model, and why
 
-The default is **qwen3:4b** with `llm.prompt_mode: chatml_prefill`. Measured against
-qwen2.5:3b and phi4-mini on the real prompts: same speed class on CPU, native prefix
-caching, and it greets a player standing next to it 24/24 times where qwen2.5 answered
-WAIT 8/8 and phi4-mini walked away half the time.
+The default is **qwen3:4b** on Ollama, with `llm.prompt_mode: chatml_prefill`. This
+section is the reasoning, with the numbers it was based on, so the choice can be
+revisited when something better comes along.
 
-qwen3 needs the prefill mode: with the cue (`ACTION:`) at the end of the user message it
-narrates its reasoning as the answer; with the cue opening the assistant turn after an
-empty think block it emits the verb. The client renders ChatML itself (`raw: true`) and
-every call an NPC makes extends one static prefix (persona, goals, rules), so the
-expensive part stays cached across verb, line and reply calls. Spoken lines carry no
-memories on purpose: with them in context the model copied its own previous line.
+### What the workload actually needs
 
-To go back to the passive-but-safe baseline, set `fast_model`/`smart_model` to
-`qwen2.5:3b-instruct` and `prompt_mode: ollama`; the ollama-mode prompts are unchanged.
+Every LLM call here wants **one short line**: a verb (`WAIT` / `SAY` / `MOVE`), a
+sentence of dialogue, or a goal. Prompts are ~300 tokens, mostly static (persona,
+goals, rules) with a small per-tick tail (memories, situation). The box is a CPU
+(no GPU offload), so:
 
-Hybrid/recurrent models (qwen3.5, lfm2) do not prefix-cache on llama.cpp without a
-checkpoint at the static/dynamic boundary; see the session notes in git history before
-trying one.
+- **Prefill dominates**, not generation. Ollama caches the KV state of a prompt's
+  prefix; with the static text first and the per-tick text last, only ~50 tokens
+  are evaluated per call instead of ~300. Anything that breaks that cache costs
+  more than the model's raw speed does.
+- **Generation throughput is shared.** Four simultaneous calls don't go faster in
+  parallel, they each go four times slower. Short outputs matter more than a fast
+  model.
+- **Judgment matters more than eloquence.** The failure that actually hurts is an
+  NPC standing silently next to a player, or walking away from one.
+
+### What was compared
+
+All measured on the real prompts, same machine, same tick harness, models pulled
+from the Ollama library (Sep 2026).
+
+| | qwen2.5:3b | phi4-mini (3.8B) | qwen3:4b | qwen3.5:4b |
+|---|---|---|---|---|
+| decision call, steady state | 1.13s | 0.97s | 0.76s | ~5.5s |
+| player standing next to NPC, x8 | WAIT 8 | SAY 4, MOVE 4 | **SAY 8** | SAY 8 |
+| alone, x4 | WAIT 4 | MOVE 4 → SAY 3 with a rule | WAIT 3, MOVE 1 | — |
+| prefix cache | native | native | native, `-np 4` | **no** (see below) |
+| thinking mode | no | no | yes, disabled via prefill | yes, forced `-np 1` |
+| dialogue | good | generic | best | good |
+
+**qwen2.5:3b** (the previous default) is fast and never wrong-footed, because it
+never does anything: WAIT to everyone, every time, even with a rule telling it to
+greet. Safe, passive, dull.
+
+**phi4-mini** is a drop-in and lively, but erratic: it walked away from a player
+who had just approached half the time, and when told not to, it started greeting
+empty rooms — and once emitted `"SHOOT."` as its entire action.
+
+**qwen3:4b** got the judgment right consistently — 24/24 greetings across three
+separate runs, quiet when alone — and writes the best lines (*"Bring it here. I'll
+mend it by sundown if it's worth mending."*). It costs integration work, described
+below, which is why it was not a drop-in.
+
+**qwen3.5:4b** (and qwen3.8, lfm2, gemma3) were ruled out by architecture, not
+quality. See the next section.
+
+### Why the prompt mode exists
+
+qwen3 is a thinking model. With the cue (`ACTION:`) at the end of the user message,
+Ollama's renderer starts a fresh assistant turn and the model narrates its
+reasoning as the answer — 8/8 unusable. With the cue *opening* the assistant turn
+after an empty `<think></think>` block, it emits the verb. So in `chatml_prefill`
+mode the client renders ChatML itself (`raw: true`) and prefills the cue.
+
+A second habit follows from that: after `ACTION:` it writes the verb, a blank line,
+then prose — never `SAY | text`. So decisions are **verb-first**: a 4-token call
+(a WAIT costs ~0.1s), then a spoken line only for SAY, a destination only for MOVE.
+Every one of those calls extends one static prefix, so the cache holds across them
+(probe: 250/311 tokens cached on a decision made right after a line call).
+
+Two things learned the hard way, both now structural:
+
+- **Spoken-line prompts carry no memories.** `said()` records each line, and under
+  a `Cedric says: "` prefill the model copied its own last line, tick after tick,
+  whatever was asked.
+- **No quoted examples in prefill mode.** An open-quote prefill facing quoted
+  examples copies example #1; the format examples also leaked verbatim into
+  speech (a tavern keeper offering "fine steel").
+
+`prompt_mode: ollama` reproduces the pre-existing prompts byte for byte, so
+switching back to qwen2.5 is a three-line config change with no code path change.
+
+### Hybrid / recurrent models and the prefix cache
+
+qwen3.5 looked like the obvious upgrade (newer, small, MLX builds for the Mac
+mini). It runs ~5–10x slower per call here, and the reason is worth recording
+because it applies to any hybrid or recurrent model (qwen3.5, lfm2, granite4,
+and sliding-window models like gemma3):
+
+Recurrent layers keep a running compressed state, not per-token KV. That state
+cannot be rewound to token 324 from token 344 — llama.cpp can only resume from a
+saved **checkpoint**, and it saves one at the *end* of each prompt. Exact repeat
+hits; one changed digit in the tail misses and re-prefills everything. The log
+line is `forcing full prompt re-processing due to lack of cache data (likely due
+to SWA or hybrid/recurrent memory)`.
+
+There is a workaround, verified but not adopted: one warm request per NPC per
+prompt type, `raw: true`, ending exactly at the static/dynamic boundary, creates a
+checkpoint there; llama.cpp then maintains it and the host prompt cache preserves
+it across NPCs even with one slot. It brought qwen3.5 from ~5.5s to ~1.1s per call,
+still ~2x qwen3:4b, and Ollama forces `-np 1` for that architecture. Not worth it
+on this CPU; possibly worth it on the mini's MLX engine.
+
+### Ollama server settings that matter
+
+- **`OLLAMA_NUM_PARALLEL=4`** (systemd drop-in). One slot means NPCs evict each
+  other's cached prefix; with four, each NPC's prefix stays resident. Ollama
+  ignores this for architectures it can't parallelise (qwen3.5).
+- **Keep Ollama current.** 0.15.6 → 0.34.2 doubled CPU prefill (102 → 228 tok/s)
+  and added `prompt_eval_cached_count` to the API, which is how the cache claims
+  above were verified rather than inferred.
+- `keep_alive: -1` is sent on every request; the default unload after five idle
+  minutes cost a ~5.7s cold start.
 
 ## Optional: TypeSafe action parsing
 
